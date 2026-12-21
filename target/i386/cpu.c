@@ -34,6 +34,7 @@
 #include "kvm/tdx.h"
 #include "sev.h"
 #include "qapi/error.h"
+#include "qapi/qapi-builtin-type-infos.h"
 #include "qemu/error-report.h"
 #include "qapi/qapi-type-infos-machine.h"
 #include "qapi/qapi-type-infos-run-state.h"
@@ -59,6 +60,7 @@
 #include "cpu-internal.h"
 
 static void x86_cpu_realizefn(DeviceState *dev, Error **errp);
+static void x86_cpu_identity_realize(X86CPU *cpu);
 static void x86_cpu_get_supported_cpuid(uint32_t func, uint32_t index,
                                         uint32_t *eax, uint32_t *ebx,
                                         uint32_t *ecx, uint32_t *edx);
@@ -10124,6 +10126,8 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
     X86CPUClass *xcc = X86_CPU_GET_CLASS(dev);
     CPUX86State *env = &cpu->env;
     Error *local_err = NULL;
+
+    x86_cpu_identity_realize(cpu);
     unsigned requested_lbr_fmt;
 
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
@@ -10562,6 +10566,158 @@ static void x86_cpu_init_default_topo(X86CPU *cpu)
     set_bit(CPU_TOPOLOGY_LEVEL_SOCKET, env->avail_cpu_topo);
 }
 
+/*
+ * The processor's identity, set by the caller in place of the model's -- the
+ * same on every architecture (Arm's in target/arm/cpu.c): a property
+ * "identity-<key>" for each identity register, the key in hexadecimal its
+ * place in the architecture -- here leaf << 32 | subleaf << 8 | register,
+ * the register 0 to 3 for EAX, EBX, ECX, EDX -- for every word of features
+ * CPUID answers, and for the registers saying what the processor is: the
+ * highest leaves (0's and 0x80000000's EAX), the vendor (leaf 0's EBX, EDX,
+ * ECX), the family, model and stepping (leaf 1's EAX), the brand (0x80000002
+ * to 0x80000004). Once one is given, every word of features not given is
+ * zero as the cpu is realized; those saying what it is keep the model's.
+ * Features the translator does not implement are filtered as QEMU filters
+ * them.
+ */
+static const int x86_identity_order[] = {R_EAX, R_EBX, R_ECX, R_EDX};
+
+static uint32_t *x86_identity_of(CPUX86State *env, uint64_t key)
+{
+    uint32_t leaf = key >> 32, subleaf = (key >> 8) & 0xffffff;
+    int named = key & 0xff;
+
+    if (subleaf != 0) {
+        return NULL;
+    }
+    if (leaf == 0) {
+        uint32_t *said[] = {&env->cpuid_level, &env->cpuid_vendor1,
+                            &env->cpuid_vendor3, &env->cpuid_vendor2};
+        return said[named];
+    }
+    if (leaf == 1 && named == 0) {
+        return &env->cpuid_version;
+    }
+    if (leaf == 0x80000000 && named == 0) {
+        return &env->cpuid_xlevel;
+    }
+    if (leaf >= 0x80000002 && leaf <= 0x80000004) {
+        return &env->cpuid_model[(leaf - 0x80000002) * 4 + named];
+    }
+    return NULL;
+}
+
+static int x86_identity_word(uint64_t key)
+{
+    uint32_t leaf = key >> 32, subleaf = (key >> 8) & 0xffffff;
+    FeatureWord w;
+
+    for (w = 0; w < FEATURE_WORDS; w++) {
+        FeatureWordInfo *wi = &feature_word_info[w];
+        if (wi->type == CPUID_FEATURE_WORD && wi->cpuid.eax == leaf &&
+            (wi->cpuid.needs_ecx ? wi->cpuid.ecx : 0) == subleaf &&
+            wi->cpuid.reg == x86_identity_order[key & 0xff]) {
+            return w;
+        }
+    }
+    return -1;
+}
+
+static void x86_identity_get(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    CPUX86State *env = &X86_CPU(obj)->env;
+    uint64_t key = *(uint64_t *)opaque;
+    uint32_t *identity = x86_identity_of(env, key);
+    uint64_t value = identity ? *identity : env->features[x86_identity_word(key)];
+
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void x86_identity_set(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    X86CPU *cpu = X86_CPU(obj);
+    CPUX86State *env = &cpu->env;
+    uint64_t key = *(uint64_t *)opaque;
+    uint32_t *identity = x86_identity_of(env, key);
+    uint64_t value;
+
+    if (!visit_type_uint64(v, name, &value, errp)) {
+        return;
+    }
+    if (value > UINT32_MAX) {
+        error_setg(errp, "%s: 0x%" PRIx64 " is wider than a register", name, value);
+        return;
+    }
+    cpu->identity_set = true;
+    if (identity) {
+        *identity = value;
+    } else {
+        int w = x86_identity_word(key);
+        env->features[w] = value;
+        env->user_features[w] = ~0ULL;
+        set_bit(w, cpu->identity_given);
+    }
+}
+
+static void x86_cpu_add_identity_properties(Object *obj)
+{
+    static uint64_t keys[FEATURE_WORDS + 18];
+    static size_t count;
+    size_t i;
+
+    if (!count) {
+        static const uint32_t leaves[] = {0x80000002, 0x80000003, 0x80000004};
+        FeatureWord w;
+        int named;
+
+        for (named = 0; named < 4; named++) {
+            keys[count++] = (uint64_t)0 << 32 | named;
+        }
+        keys[count++] = (uint64_t)1 << 32;
+        keys[count++] = (uint64_t)0x80000000 << 32;
+        for (i = 0; i < ARRAY_SIZE(leaves); i++) {
+            for (named = 0; named < 4; named++) {
+                keys[count++] = (uint64_t)leaves[i] << 32 | named;
+            }
+        }
+        for (w = 0; w < FEATURE_WORDS; w++) {
+            FeatureWordInfo *wi = &feature_word_info[w];
+            if (wi->type == CPUID_FEATURE_WORD) {
+                for (named = 0; x86_identity_order[named] != wi->cpuid.reg; named++) {
+                }
+                keys[count++] = (uint64_t)wi->cpuid.eax << 32 |
+                                (wi->cpuid.needs_ecx ? wi->cpuid.ecx : 0) << 8 | named;
+            }
+        }
+    }
+    for (i = 0; i < count; i++) {
+        g_autofree char *name = g_strdup_printf("identity-%" PRIx64, keys[i]);
+        if (!object_property_find(obj, name)) {
+            object_property_add(obj, name, "uint64", &uint64_type_info, x86_identity_get,
+                                x86_identity_set, NULL, &keys[i]);
+        }
+    }
+}
+
+/* The words of features the caller did not give, zero where it gave one. */
+static void x86_cpu_identity_realize(X86CPU *cpu)
+{
+    FeatureWord w;
+
+    if (!cpu->identity_set) {
+        return;
+    }
+    for (w = 0; w < FEATURE_WORDS; w++) {
+        if (feature_word_info[w].type == CPUID_FEATURE_WORD &&
+            !test_bit(w, cpu->identity_given)) {
+            cpu->env.features[w] = 0;
+            cpu->env.user_features[w] = ~0ULL;
+        }
+    }
+}
+
 static void x86_cpu_initfn(Object *obj)
 {
     X86CPU *cpu = X86_CPU(obj);
@@ -10578,6 +10734,7 @@ static void x86_cpu_initfn(Object *obj)
                         &X86CPUFeatureWordInfo_type_info,
                         x86_cpu_get_feature_words,
                         NULL, NULL, (void *)cpu->filtered_features);
+    x86_cpu_add_identity_properties(obj);
 
     object_property_add_alias(obj, "sse3", obj, "pni");
     object_property_add_alias(obj, "pclmuldq", obj, "pclmulqdq");

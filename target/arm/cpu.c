@@ -27,6 +27,8 @@
 #include "target/arm/tcg/idau.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
+#include "qapi/qapi-builtin-type-infos.h"
+#include "qapi/visitor.h"
 #include "cpu.h"
 #ifdef CONFIG_TCG
 #include "exec/translation-block.h"
@@ -1563,6 +1565,108 @@ static void arm_cpu_propagate_feature_implications(ARMCPU *cpu)
     }
 }
 
+/*
+ * The processor's identity, set by the caller in place of the model's -- the
+ * same on every architecture (x86's in target/i386/cpu.c): a property
+ * "identity-<key>" for each identity register, the key in hexadecimal its
+ * place in the architecture -- here the system register's encoding,
+ * op0 << 14 | op1 << 11 | CRn << 7 | CRm << 3 | op2 (ENCODE_ID_REG) -- for
+ * every register of cpu-sysregs.h.inc but MPIDR_EL1, each processor's own,
+ * and the multiplexed CCSIDR_EL1. Once one is given, every register of
+ * features (ID_*, MVFR*) not given is zero; those saying what the processor
+ * is (MIDR_EL1, REVIDR_EL1, CTR_EL0, DCZID_EL0, CLIDR_EL1, ...) keep the
+ * model's. They are set once the features the cpu's own properties derive
+ * (pauth, sve, sme, lpa2) are finalized, so no property overrides them. What
+ * they say is what the translator accepts.
+ */
+static const struct {
+    const char *name;
+    ARMIDRegisterIdx idx;
+    uint32_t key;
+} arm_identity_registers[] = {
+#define DEF(NAME, OP0, OP1, CRN, CRM, OP2) \
+    { #NAME, NAME##_IDX, ENCODE_ID_REG(OP0, OP1, CRN, CRM, OP2) },
+#define DEF_MUX(NAME, OP0, OP1, CRN, CRM, OP2, NUM)
+#include "cpu-sysregs.h.inc"
+#undef DEF
+#undef DEF_MUX
+};
+
+static bool arm_identity_is_features(const char *name)
+{
+    return g_str_has_prefix(name, "ID_") || g_str_has_prefix(name, "MVFR");
+}
+
+static void arm_identity_get(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    ARMCPU *cpu = ARM_CPU(obj);
+    ARMIDRegisterIdx idx = (uintptr_t)opaque;
+    uint64_t value = idx == CTR_EL0_IDX ? cpu->ctr :
+                     test_bit(idx, cpu->identity_given) && !qdev_is_realized(DEVICE(obj)) ?
+                     cpu->identity_values[idx] : cpu->isar.idregs[idx];
+
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void arm_identity_set(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    ARMCPU *cpu = ARM_CPU(obj);
+    ARMIDRegisterIdx idx = (uintptr_t)opaque;
+    uint64_t value;
+
+    if (!visit_type_uint64(v, name, &value, errp)) {
+        return;
+    }
+    if (idx == CTR_EL0_IDX) {
+        cpu->ctr = value;   /* TCG reads it of its own field */
+        cpu->ctr_given = true;
+    } else {
+        cpu->identity_values[idx] = value;
+        set_bit(idx, cpu->identity_given);
+    }
+}
+
+static void arm_cpu_add_identity_properties(Object *obj)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(arm_identity_registers); i++) {
+        ARMIDRegisterIdx idx = arm_identity_registers[i].idx;
+        g_autofree char *name = NULL;
+
+        if (idx == MPIDR_EL1_IDX) {
+            continue;
+        }
+        name = g_strdup_printf("identity-%x", arm_identity_registers[i].key);
+        object_property_add(obj, name, "uint64", &uint64_type_info, arm_identity_get,
+                            arm_identity_set, NULL, (void *)(uintptr_t)idx);
+    }
+}
+
+/*
+ * The registers the caller gave set, and those of features it did not give
+ * zero, where it gave one.
+ */
+static void arm_cpu_identity_realize(ARMCPU *cpu)
+{
+    size_t i;
+
+    if (bitmap_empty(cpu->identity_given, NUM_ID_IDX) && !cpu->ctr_given) {
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(arm_identity_registers); i++) {
+        ARMIDRegisterIdx idx = arm_identity_registers[i].idx;
+
+        if (test_bit(idx, cpu->identity_given)) {
+            cpu->isar.idregs[idx] = cpu->identity_values[idx];
+        } else if (arm_identity_is_features(arm_identity_registers[i].name)) {
+            cpu->isar.idregs[idx] = 0;
+        }
+    }
+}
+
 static void arm_cpu_post_init(Object *obj)
 {
     ARMCPU *cpu = ARM_CPU(obj);
@@ -1745,6 +1849,7 @@ static void arm_cpu_post_init(Object *obj)
     }
 #endif
     qdev_property_add_static(DEVICE(obj), &arm_cpu_cfgend_property);
+    arm_cpu_add_identity_properties(obj);
 }
 
 static void arm_cpu_finalizefn(Object *obj)
@@ -1937,6 +2042,8 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
         error_propagate(errp, local_err);
         return;
     }
+
+    arm_cpu_identity_realize(cpu);
 
     if (!cpu->gt_cntfrq_hz) {
         /*

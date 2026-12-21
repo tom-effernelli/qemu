@@ -2548,6 +2548,14 @@ struct ArchCPU {
     int32_t hv_max_vps;
 
     bool xen_vapic;
+
+    /*
+     * The words of features the caller gave (the "identity-<key>"
+     * properties, x86_cpu_add_identity_properties), and whether it gave any
+     * register of the identity.
+     */
+    DECLARE_BITMAP(identity_given, FEATURE_WORDS);
+    bool identity_set;
 };
 
 typedef struct X86CPUModel X86CPUModel;

@@ -1203,6 +1203,14 @@ struct ArchCPU {
 
     /* Generic timer counter frequency, in Hz */
     uint64_t gt_cntfrq_hz;
+    /*
+     * The identity registers the caller gave (the "identity-<key>"
+     * properties, arm_cpu_add_identity_properties), by their index, and
+     * whether CTR_EL0 is one.
+     */
+    DECLARE_BITMAP(identity_given, NUM_ID_IDX);
+    uint64_t identity_values[NUM_ID_IDX];
+    bool ctr_given;
 };
 
 typedef struct ARMCPUInfo {
