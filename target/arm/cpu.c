@@ -1577,7 +1577,10 @@ static void arm_cpu_propagate_feature_implications(ARMCPU *cpu)
  * is (MIDR_EL1, REVIDR_EL1, CTR_EL0, DCZID_EL0, CLIDR_EL1, ...) keep the
  * model's. They are set once the features the cpu's own properties derive
  * (pauth, sve, sme, lpa2) are finalized, so no property overrides them. What
- * they say is what the translator accepts.
+ * they say is what the translator accepts. The translator alone presents
+ * them: under another accelerator the guest reads the host's registers,
+ * which the kernel answers, so a cpu given an identity there is refused,
+ * never started with another than it was given.
  */
 static const struct {
     const char *name;
@@ -1649,12 +1652,17 @@ static void arm_cpu_add_identity_properties(Object *obj)
  * The registers the caller gave set, and those of features it did not give
  * zero, where it gave one.
  */
-static void arm_cpu_identity_realize(ARMCPU *cpu)
+static bool arm_cpu_identity_realize(ARMCPU *cpu, Error **errp)
 {
     size_t i;
 
     if (bitmap_empty(cpu->identity_given, NUM_ID_IDX) && !cpu->ctr_given) {
-        return;
+        return true;
+    }
+    if (!tcg_enabled()) {
+        error_setg(errp, "identity-*: the accelerator presents the host's "
+                   "identity registers, not those given; only TCG presents them");
+        return false;
     }
     for (i = 0; i < ARRAY_SIZE(arm_identity_registers); i++) {
         ARMIDRegisterIdx idx = arm_identity_registers[i].idx;
@@ -1665,6 +1673,7 @@ static void arm_cpu_identity_realize(ARMCPU *cpu)
             cpu->isar.idregs[idx] = 0;
         }
     }
+    return true;
 }
 
 static void arm_cpu_post_init(Object *obj)
@@ -2038,7 +2047,9 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
         return;
     }
 
-    arm_cpu_identity_realize(cpu);
+    if (!arm_cpu_identity_realize(cpu, errp)) {
+        return;
+    }
 
     if (!cpu->gt_cntfrq_hz) {
         /*

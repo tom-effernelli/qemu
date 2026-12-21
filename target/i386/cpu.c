@@ -10589,8 +10589,9 @@ static void x86_cpu_init_default_topo(X86CPU *cpu)
  * ECX), the family, model and stepping (leaf 1's EAX), the brand (0x80000002
  * to 0x80000004). Once one is given, every word of features not given is
  * zero as the cpu is realized; those saying what it is keep the model's.
- * Features the translator does not implement are filtered as QEMU filters
- * them.
+ * The cpu given an identity is the one given or none: a feature the
+ * accelerator cannot present -- the translator's, or the host's under KVM --
+ * refuses it, as "enforce" does, never dropped.
  */
 static const int x86_identity_order[] = {R_EAX, R_EBX, R_ECX, R_EDX};
 
@@ -10721,6 +10722,7 @@ static void x86_cpu_identity_realize(X86CPU *cpu)
     if (!cpu->identity_set) {
         return;
     }
+    cpu->enforce_cpuid = true;
     for (w = 0; w < FEATURE_WORDS; w++) {
         if (feature_word_info[w].type == CPUID_FEATURE_WORD &&
             !test_bit(w, cpu->identity_given)) {
