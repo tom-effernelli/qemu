@@ -611,12 +611,74 @@ static void aes_realize(DeviceState *dev, Error **errp)
     }
 }
 
+/*
+ * The engine's state, for a snapshot or a migration: its registers, its
+ * command FIFO, the keys and IVs a guest loaded, its mode. A command runs
+ * whole within the register write that completes it, its DMA included, so
+ * none is ever half done when the machine stops.
+ */
+static const VMStateDescription vmstate_aes_key = {
+    .name = "apple-aes/key",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(key_len, Key),
+        VMSTATE_UINT8_ARRAY(key, Key, 32),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_aes_iv = {
+    .name = "apple-aes/iv",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(iv, IV, 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int aes_post_load(void *opaque, int version_id)
+{
+    AESState *s = opaque;
+
+    if (s->fifo_idx > MAX_FIFO_SIZE) {
+        return -EINVAL;
+    }
+    aes_update_irq(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_aes = {
+    .name = TYPE_APPLE_AES,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = aes_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(status, AESState),
+        VMSTATE_UINT32(q_status, AESState),
+        VMSTATE_UINT32(irq_status, AESState),
+        VMSTATE_UINT32(irq_enable, AESState),
+        VMSTATE_UINT32(watermark, AESState),
+        VMSTATE_UINT32(flag_info, AESState),
+        VMSTATE_UINT32_ARRAY(fifo, AESState, MAX_FIFO_SIZE),
+        VMSTATE_UINT32(fifo_idx, AESState),
+        VMSTATE_STRUCT_ARRAY(key, AESState, 2, 1, vmstate_aes_key, Key),
+        VMSTATE_STRUCT_ARRAY(iv, AESState, 4, 1, vmstate_aes_iv, IV),
+        VMSTATE_BOOL(is_encrypt, AESState),
+        VMSTATE_SINGLE(block_mode, AESState, 1, vmstate_info_int32,
+                       QCryptoCipherMode),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void aes_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->realize = aes_realize;
+    dc->vmsd = &vmstate_aes;
     rc->phases.hold = aes_reset;
 }
 
